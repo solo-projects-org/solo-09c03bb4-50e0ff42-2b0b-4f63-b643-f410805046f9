@@ -1,0 +1,96 @@
+{% extends "base.html" %}
+{% block title %}现行对照 · 旧水位基准换统查证台{% endblock %}
+
+{% block content %}
+<section class="page-head">
+  <h1>现行基准对照（SQLite）</h1>
+  <p>下表是当前被所有查询共用的一份已提交对照；每次 CSV 换报都在单事务内整表替换。</p>
+</section>
+
+{% if replaced_batch %}
+<div class="flash flash-success">
+  批次 #{{ replaced_batch.id }} 已生效：{{ replaced_batch.row_count }} 条对照
+  {% if replaced_batch.filename %}（来源：{{ replaced_batch.filename }}）{% endif %}，
+  提交时间 {{ replaced_batch.created_at }}。
+</div>
+{% endif %}
+
+<div class="card">
+  <div class="section-title-row">
+    <h2>对照明细（共 {{ records|length }} 条）</h2>
+    <div class="actions-row" style="margin-bottom:0;">
+      <a class="btn" href="{{ url_for('export_csv') }}">⬇ 导出当前 CSV</a>
+      <a class="btn primary" href="{{ url_for('import_page') }}">CSV 整表换报</a>
+      <a class="btn" href="{{ url_for('index') }}">前往分段查询 →</a>
+    </div>
+  </div>
+
+  {% if batch %}
+  <div class="snapshot-bar">
+    <span>当前快照批次 <code>#{{ batch.id }}</code></span>
+    <span>来源：{{ batch.filename or '—' }}</span>
+    <span>提交时间：{{ batch.created_at }}</span>
+    <span>状态：{{ '已提交' if batch.status == 'committed' else batch.status }}</span>
+  </div>
+  {% endif %}
+
+  {% if records %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>ID</th><th>基准1（A）</th><th>基准2（B）</th>
+          <th class="num">毫米差 δ = H(B)−H(A)</th>
+          <th>生效起（含）</th><th>生效止（不含）</th><th>来源批次</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for r in records %}
+        <tr>
+          <td class="mono">#{{ r.id }}</td>
+          <td>{{ r.datum_a }}</td>
+          <td>{{ r.datum_b }}</td>
+          <td class="num signed {{ 'pos' if r.delta_mm > 0 else ('neg' if r.delta_mm < 0 else '') }}">{{ r.delta_mm|mm }} mm</td>
+          <td class="mono">{{ r.valid_from.isoformat() }}</td>
+          <td class="mono">{{ r.valid_to.isoformat() }}</td>
+          <td class="dim mono">#{{ r.batch_id or '—' }}{% if r.source %}<br>{{ r.source }}{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty-state">
+    <span class="big">🗂️</span>
+    现行对照表为空。请前往 <a href="{{ url_for('import_page') }}">CSV 整表换报</a> 导入，
+    或在导入页一键载入内置样例。
+  </div>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>最近换报批次</h2>
+  {% if batches %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>#</th><th>来源文件 / 标注</th><th class="num">导入条数</th><th>结果</th><th>时间</th></tr></thead>
+      <tbody>
+      {% for b in batches %}
+        <tr>
+          <td class="mono">#{{ b.id }}</td>
+          <td>{{ b.filename or '—' }}
+            {% if b.message %}<div class="dim" title="{{ b.message }}">{{ b.message[:100] }}{% if b.message|length > 100 %}…{% endif %}</div>{% endif %}
+          </td>
+          <td class="num">{{ b.row_count }}</td>
+          <td><span class="badge batch-{{ b.status }}">{{ '整表换报成功' if b.status == 'committed' else '换报失败（旧表照旧）' }}</span></td>
+          <td class="dim mono">{{ b.created_at }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">暂无批次记录。</p>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,128 @@
+{% extends "base.html" %}
+{% block title %}CSV 整表换报 · 旧水位基准换统查证台{% endblock %}
+
+{% block content %}
+<section class="page-head">
+  <h1>从 CSV 导入基准对照（整表换报）</h1>
+  <p>CSV 每条记录含 <b>两个基准、带正负号的毫米差、生效起止日（含起不含止）</b>。
+     导入时先全量校验；<b>全部合法才在一个数据库事务内替换整张现行对照表</b>，
+     任何一行出错或写入失败，旧表与查询照旧可用。</p>
+</section>
+
+{% if parse_result and not parse_result.ok %}
+<div class="alert-error">
+  <b>CSV 校验未通过，本次换报已拒绝，现行对照未改动（当前 {{ current_count }} 条）。</b>
+  <ul>
+    {% for err in parse_result.errors[:50] %}
+      <li>{% if err.line %}第 {{ err.line }} 行：{% endif %}{{ err.message }}</li>
+    {% endfor %}
+    {% if parse_result.errors|length > 50 %}<li>……另有 {{ parse_result.errors|length - 50 }} 条错误未列出</li>{% endif %}
+  </ul>
+</div>
+{% endif %}
+
+<div class="grid-2">
+  <div>
+    <div class="card">
+      <h2>方式一：上传 CSV 文件</h2>
+      <form method="post" action="{{ url_for('import_submit') }}" enctype="multipart/form-data">
+        <div class="field" style="margin-bottom:12px;">
+          <label for="csv_file">选择 .csv 文件（UTF-8 / GB18030 均可，≤ 5 MB）</label>
+          <input type="file" id="csv_file" name="csv_file" accept=".csv,text/csv" required>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn primary">校验并整表换报</button>
+          <span class="muted">换报成功后跳转现行对照表</span>
+        </div>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>方式二：直接粘贴 CSV 文本</h2>
+      <form method="post" action="{{ url_for('import_submit') }}">
+        <div class="field" style="margin-bottom:10px;">
+          <label for="csv_text">CSV 内容（首行为表头）</label>
+          <textarea id="csv_text" name="csv_text" class="csv-text" placeholder="基准1,基准2,毫米差,生效起,生效止&#10;1985国家高程基准,老港站冻结基面,+320,2000-01-01,2008-01-01">{{ submitted_text or '' }}</textarea>
+        </div>
+        <div class="field" style="margin-bottom:12px;">
+          <label for="source_name">来源标注（可选，记入批次）</label>
+          <input type="text" id="source_name" name="source_name" placeholder="例如：2024 年档案整编导出">
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn primary">校验并整表换报</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>可试样例（点击即整表换报为样例数据）</h2>
+      <p class="muted" style="margin-top:0;">
+        内置样例覆盖：直接对照反向取反、多基准中转链、多年分段、缺依据、以及一组三角矛盾（冲突）。
+        应用首次启动且数据库为空时也会自动载入该样例。
+      </p>
+      <div class="actions-row">
+        <form method="post" action="{{ url_for('import_sample_form') }}" style="display:inline;">
+          <button type="submit" class="btn success">⟳ 载入内置样例（{{ sample_name }}）并换报</button>
+        </form>
+        <a class="btn" href="{{ url_for('sample_file', filename='comparisons_sample.csv') }}">下载完整样例 CSV</a>
+        <a class="btn" href="{{ url_for('sample_file', filename='comparisons_minimal.csv') }}">下载精简样例</a>
+        <a class="btn danger" href="{{ url_for('sample_file', filename='comparisons_bad.csv') }}">下载报错样例（用于验证换报失败）</a>
+        <a class="btn" href="{{ url_for('index') }}">去样例查询 →</a>
+      </div>
+    </div>
+  </div>
+
+  <div>
+    <div class="card">
+      <h2>CSV 格式约定</h2>
+      <div class="table-wrap">
+        <table class="data">
+          <thead><tr><th>列名</th><th>含义</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">基准1</td><td>对照的第一个基准名（有序）</td></tr>
+            <tr><td class="mono">基准2</td><td>对照的第二个基准名</td></tr>
+            <tr><td class="mono">毫米差</td><td>带正负号的整数/小数；<b>δ = H(基准2) − H(基准1)</b>，单位 mm。基准1→基准2 加 δ，反向加 −δ</td></tr>
+            <tr><td class="mono">生效起</td><td>YYYY-MM-DD，<b>含当日</b></td></tr>
+            <tr><td class="mono">生效止</td><td>YYYY-MM-DD，<b>不含当日</b>；必须晚于生效起</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <h3>示例</h3>
+      <div class="code-block">基准1,基准2,毫米差,生效起,生效止
+1985国家高程基准,老港站冻结基面,<span class="c">+320</span>,2000-01-01,2008-01-01
+老港站冻结基面,吴淞高程系,<span class="c">+470</span>,2005-01-01,2010-01-01
+1985国家高程基准,吴淞高程系,<span class="c">-190</span>,2005-01-01,2010-01-01</div>
+      <p class="muted">表头也兼容 <code>datum_a,datum_b,delta_mm,valid_from,valid_to</code> 等英文列名；
+        分隔符支持逗号、分号、制表符；文件编码支持 UTF-8（含 BOM）与 GB18030。</p>
+    </div>
+
+    <div class="card">
+      <h2>换报批次记录</h2>
+      {% if batches %}
+      <div class="table-wrap">
+        <table class="data">
+          <thead><tr><th>#</th><th>来源</th><th class="num">条数</th><th>状态</th><th>时间</th></tr></thead>
+          <tbody>
+          {% for b in batches %}
+            <tr>
+              <td class="mono">#{{ b.id }}</td>
+              <td>{{ b.filename or '—' }}
+                {% if b.status == 'failed' and b.message %}<div class="dim" title="{{ b.message }}">{{ b.message[:80] }}{% if b.message|length > 80 %}…{% endif %}</div>{% endif %}
+              </td>
+              <td class="num">{{ b.row_count }}</td>
+              <td><span class="badge batch-{{ b.status }}">{{ '已换报' if b.status == 'committed' else '失败未动表' }}</span></td>
+              <td class="dim mono">{{ b.created_at }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <div class="empty-state"><span class="big">📋</span>暂无换报记录</div>
+      {% endif %}
+      <p class="muted" style="margin-bottom:0;margin-top:10px;">当前现行对照共 <b>{{ current_count }}</b> 条，可在
+        <a href="{{ url_for('records_page') }}">现行对照页</a> 查看或导出。</p>
+    </div>
+  </div>
+</div>
+{% endblock %}

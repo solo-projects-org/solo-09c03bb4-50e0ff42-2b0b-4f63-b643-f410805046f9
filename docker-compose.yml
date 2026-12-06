@@ -1,0 +1,31 @@
+services:
+  datum-archive:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: datum-conversion-archive:1.0.0
+    container_name: datum-conversion-archive
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库放在命名卷 /data 中，换报与查询持久化
+      DATUM_DB: /data/datum.db
+      SAMPLE_CSV: /app/samples/comparisons_sample.csv
+      SAMPLE_DIR: /app/samples
+      UNIFIED_DATUM: "1985国家高程基准"
+      PORT: "8000"
+      # 生产部署请通过 .env 或 secret 覆盖
+      FLASK_SECRET_KEY: "change-me-in-production-please"
+    volumes:
+      - datum-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4).status==200 else 1)"]
+      interval: 15s
+      timeout: 6s
+      retries: 5
+      start_period: 6s
+
+volumes:
+  datum-data:
+    name: datum-conversion-archive-data

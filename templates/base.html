@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}旧水位基准换统查证台{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="{{ url_for('index') }}">
+      <span class="brand-mark">⇄</span>
+      <span class="brand-text">
+        旧水位基准换统查证台
+        <small>基准对照 · 有效期分段 · 统一高程换算</small>
+      </span>
+    </a>
+    <nav class="nav">
+      <a href="{{ url_for('index') }}" class="{{ 'active' if request.endpoint == 'index' }}">时段查询</a>
+      <a href="{{ url_for('records_page') }}" class="{{ 'active' if request.endpoint == 'records_page' }}">现行对照</a>
+      <a href="{{ url_for('import_page') }}" class="{{ 'active' if request.endpoint == 'import_page' }}">CSV 整表换报</a>
+      <a href="{{ url_for('api_health') }}" target="_blank" rel="noopener">健康检查</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      <div class="flash-stack">
+        {% for category, message in messages %}
+          <div class="flash flash-{{ category }}" role="status">{{ message }}</div>
+        {% endfor %}
+      </div>
+    {% endif %}
+  {% endwith %}
+
+  {% block content %}{% endblock %}
+</main>
+
+<footer class="footer">
+  <div class="container">
+    <span>口径：CSV 每条对照为「基准1 → 基准2」的毫米差 δ = H(基准2) − H(基准1)，生效期 <b>含起不含止</b>；反向使用 δ 取反。</span>
+    <span>Flask · SQLite · Docker Compose</span>
+  </div>
+</footer>
+</body>
+</html>

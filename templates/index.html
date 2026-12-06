@@ -1,0 +1,231 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m %}
+{% block title %}时段查询 · 旧水位基准换统查证台{% endblock %}
+
+{% block content %}
+<section class="page-head">
+  <h1>哪些时段能换到统一高程基准？</h1>
+  <p>选择旧站基准与日期段，系统按「同时有效的对照」把查询区间切成若干有效期分段，
+     逐段给出 <b>可换算</b>（毫米差 + 所据对照）、<b>缺依据</b> 或 <b>冲突</b>（列出证实矛盾的对照）。
+     全程按日期边界分段，不逐日展开；反向使用对照时毫米差自动取反。</p>
+</section>
+
+<form class="card query-form" method="get" action="{{ url_for('index') }}">
+  <div class="field">
+    <label for="old_datum">旧站基准（待换算）</label>
+    <input type="text" id="old_datum" name="old_datum" list="datum-list"
+           value="{{ form.old_datum }}" placeholder="例如：老港站冻结基面" required>
+  </div>
+  <div class="field">
+    <label for="target_datum">统一高程基准（目标）</label>
+    <input type="text" id="target_datum" name="target_datum" list="datum-list"
+           value="{{ form.target_datum }}" placeholder="例如：1985国家高程基准" required>
+  </div>
+  <div class="field">
+    <label for="date_from">查询起始日（含）</label>
+    <input type="date" id="date_from" name="date_from" value="{{ form.date_from }}" required>
+  </div>
+  <div class="field">
+    <label for="date_to">查询截止日</label>
+    <input type="date" id="date_to" name="date_to" value="{{ form.date_to }}" required>
+    <select name="end_mode" aria-label="截止日口径">
+      <option value="inclusive" {{ 'selected' if form.end_mode != 'exclusive' else '' }}>截止日含当日（默认）</option>
+      <option value="exclusive" {{ 'selected' if form.end_mode == 'exclusive' else '' }}>截止日不含（同 CSV 口径）</option>
+    </select>
+  </div>
+  <div class="form-actions">
+    <button type="submit" class="btn primary">按有效期分段查询</button>
+    <a class="btn" href="{{ url_for('index') }}">载入样例默认条件</a>
+    <a class="btn" href="{{ url_for('import_page') }}">导入新对照</a>
+  </div>
+  <datalist id="datum-list">
+    {% for name in datum_names %}<option value="{{ name }}"></option>{% endfor %}
+  </datalist>
+</form>
+
+{% if form_error %}
+<div class="alert-error"><b>查询条件有误：</b>{{ form_error }}</div>
+{% endif %}
+
+{% if plan %}
+  {% if snapshot %}
+  <div class="snapshot-bar">
+    <span>🔒 本次查询使用同一份已提交对照快照：
+      批次 <code>#{{ snapshot.id }}</code>
+      {% if snapshot.filename %}（{{ snapshot.filename }}）{% endif %}
+      ，提交于 {{ snapshot.created_at }}
+    </span>
+    <a href="{{ url_for('api_query') }}?old_datum={{ form.old_datum|urlencode }}&target_datum={{ form.target_datum|urlencode }}&date_from={{ form.date_from }}&date_to={{ form.date_to }}&end_mode={{ form.end_mode }}" target="_blank" rel="noopener">查看 JSON 结果</a>
+  </div>
+  {% endif %}
+
+  {% set s = plan.summary %}
+  <div class="summary-row">
+    <span class="chip total">分段 {{ s.total }} 段</span>
+    <span class="chip ok">可换算 {{ s.convertible }} 段</span>
+    <span class="chip conflict">冲突 {{ s.conflict }} 段</span>
+    <span class="chip missing">缺依据 {{ s.missing }} 段</span>
+  </div>
+
+  <div class="card">
+    <h2>分段时间轴（块宽按天数比例，颜色即结论）</h2>
+    <div class="timeline" role="img" aria-label="分段结论时间轴">
+      {% for seg in plan.segments %}
+      <a class="timeline-seg {{ seg.status }}"
+         style="flex-grow: {{ seg.days }}; flex-basis: 0;"
+         href="#seg-{{ loop.index }}"
+         title="第{{ loop.index }}段 {{ seg.start }} ~ {{ seg.end }}（不含）：{{ seg.status_label }}"></a>
+      {% endfor %}
+    </div>
+    <div class="timeline-legend">
+      <span><i class="legend-dot convertible"></i>可换算</span>
+      <span><i class="legend-dot conflict"></i>冲突（对照不能同时成立）</span>
+      <span><i class="legend-dot missing"></i>缺依据（连不到统一基准）</span>
+      <span class="muted">区间口径：{{ plan.query.date_from }} ≤ t &lt; {{ plan.query.date_to_exclusive }}（页面截止日 {{ plan.query.date_to_inclusive }} 含当日）</span>
+    </div>
+
+    <details class="overview-toggle" open>
+      <summary class="muted" style="cursor:pointer;font-weight:600;">分段一览（点击行号可定位明细）</summary>
+      <div class="table-wrap" style="margin-top:8px;">
+        <table class="data overview">
+          <thead>
+            <tr><th>#</th><th>时段（起含 / 止不含）</th><th>覆盖日历日</th><th>结论</th><th class="num">毫米差</th><th>所据对照 ID</th></tr>
+          </thead>
+          <tbody>
+          {% for seg in plan.segments %}
+            <tr class="row-{{ seg.status }}">
+              <td><a href="#seg-{{ loop.index }}">{{ loop.index }}</a></td>
+              <td class="mono">{{ seg.start }} → {{ seg.end }}</td>
+              <td class="dim">{{ seg.start }} ~ {{ seg.end_inclusive }}</td>
+              <td>{{ m.status_badge(seg.status, seg.status_label) }}</td>
+              <td class="num">
+                {% if seg.delta_mm is not none %}<b class="signed {{ 'pos' if seg.delta_mm[0] != '-' else 'neg' }}">{{ seg.delta_mm }}</b> mm
+                {% else %}—{% endif %}
+              </td>
+              <td class="mono">
+                {% if seg.basis_ids %}{{ seg.basis_ids | join('、') }}{% else %}<span class="dim">无</span>{% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  </div>
+
+  <h2 style="margin: 6px 2px 12px; font-size: 19px;">分段查证明细</h2>
+
+  {% for seg in plan.segments %}
+  <section class="seg-card {{ seg.status }}" id="seg-{{ loop.index }}">
+    <header class="seg-head">
+      <div class="seg-range">
+        <span class="seg-no">第 {{ loop.index }} 段</span>
+        <strong class="mono">{{ seg.start }} ≤ t &lt; {{ seg.end }}</strong>
+        <span class="seg-cal">共 {{ seg.days }} 天；即日历日 {{ seg.start }} 至 {{ seg.end_inclusive }}（止日不含）</span>
+      </div>
+      {{ m.status_badge(seg.status, seg.status_label) }}
+    </header>
+    <p class="seg-note">{{ seg.note }}</p>
+
+    {% if seg.status == 'convertible' %}
+      <div class="result-value">
+        <span class="rv-label">{{ plan.query.old_datum }} → {{ plan.query.target_datum }} 换算毫米差</span>
+        <span class="rv-delta">{{ seg.delta_mm }}</span><span class="rv-unit">mm</span>
+      </div>
+      <h3 style="margin:0 0 8px;font-size:14px;color:var(--ink-soft);">所据对照链（{{ seg.path | length }} 条；反向使用的已自动取反）</h3>
+      {{ m.chain_steps(seg.path) }}
+
+    {% elif seg.status == 'conflict' %}
+      {% for c in seg.conflicts %}
+      <div class="conflict-box">
+        <div class="conflict-title">
+          矛盾证据组 {{ loop.index }}：证明环闭合差 = <b>{{ c.cycle_sum_mm }}</b> mm（≠ 0，环上对照不能同时成立）
+        </div>
+        <div class="table-wrap">
+          <table class="evidence-table">
+            <thead>
+              <tr><th>对照</th><th>记录差值 δ = H(基准2) − H(基准1)</th><th>环上实际行进方向</th><th class="num">本步累加（已按方向取反）</th></tr>
+            </thead>
+            <tbody>
+            {% for st in c.cycle %}
+              <tr>
+                <td><b>#{{ st.comparison_id }}</b><br><span class="dim">{{ st.datum_a }} ⇄ {{ st.datum_b }}</span></td>
+                <td class="num">{{ st.delta_mm }} mm</td>
+                <td>{{ st.traversal_from }} → {{ st.traversal_to }}</td>
+                <td class="num signed {{ 'pos' if st.signed_mm[0] != '-' else 'neg' }}">{{ st.signed_mm }} mm</td>
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <div class="routes">
+          {% for r in c.routes %}
+          <div class="route">
+            <div class="route-label">{{ r.label }}；合计 <span class="num">{{ r.total_mm }}</span> mm；涉及对照 ID：{{ r.record_ids | join('、') }}</div>
+            {{ m.chain_steps(r.steps) }}
+          </div>
+          {% endfor %}
+        </div>
+        <p class="conflict-msg">{{ c.message }}</p>
+      </div>
+      {% endfor %}
+
+      <details style="margin-top:10px;">
+        <summary class="muted" style="cursor:pointer;font-weight:600;">本段同时有效的全部对照（{{ seg.active_count }} 条）</summary>
+        <div class="table-wrap" style="margin-top:8px;">
+          <table class="data">
+            <thead><tr><th>ID</th><th>基准1</th><th>基准2</th><th class="num">毫米差</th><th>生效起</th><th>生效止(不含)</th></tr></thead>
+            <tbody>
+            {% for a in seg.active %}
+              <tr><td class="mono">#{{ a.id }}</td><td>{{ a.datum_a }}</td><td>{{ a.datum_b }}</td>
+                  <td class="num signed {{ 'pos' if a.delta_mm[0] != '-' else 'neg' }}">{{ a.delta_mm }}</td>
+                  <td class="mono">{{ a.valid_from }}</td><td class="mono">{{ a.valid_to }}</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </details>
+
+    {% else %}
+      <div class="missing-box">
+        <div>⚠️ 本段查不到通往统一基准「{{ plan.query.target_datum }}」的有效对照链，标记为 <b>缺依据</b>，不得给出换算值。</div>
+        {% if seg.active %}
+        <details>
+          <summary>本段有效对照 {{ seg.active_count }} 条（ID：{{ seg.basis_ids | join('、') }}）——可核对它们连接到了哪些基准</summary>
+          <div class="table-wrap" style="margin-top:8px;">
+            <table class="data">
+              <thead><tr><th>ID</th><th>基准1</th><th>基准2</th><th class="num">毫米差</th><th>生效起</th><th>生效止(不含)</th></tr></thead>
+              <tbody>
+              {% for a in seg.active %}
+                <tr><td class="mono">#{{ a.id }}</td><td>{{ a.datum_a }}</td><td>{{ a.datum_b }}</td>
+                    <td class="num">{{ a.delta_mm }}</td>
+                    <td class="mono">{{ a.valid_from }}</td><td class="mono">{{ a.valid_to }}</td></tr>
+              {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </details>
+        {% else %}
+          <p class="muted" style="margin:6px 0 0;">本段没有任何对照生效。</p>
+        {% endif %}
+      </div>
+    {% endif %}
+  </section>
+  {% endfor %}
+
+  <div class="card">
+    <h2>接口与复算</h2>
+    <p class="muted" style="margin-top:0;">
+      同一查询可用 JSON API 复现：
+      <code>GET /api/query?old_datum=...&amp;target_datum=...&amp;date_from=YYYY-MM-DD&amp;date_to=YYYY-MM-DD</code>
+      （<code>date_to</code> 默认含当日；加 <code>&amp;end_exclusive=1</code> 则按不含止点解释）。
+      响应中的 <code>snapshot.batch</code> 即本次使用的已提交批次。
+    </p>
+    <div class="actions-row" style="margin-bottom:0;">
+      <a class="btn" href="{{ url_for('api_query', old_datum=form.old_datum, target_datum=form.target_datum, date_from=form.date_from, date_to=form.date_to, end_mode=form.end_mode) }}" target="_blank" rel="noopener">打开本次 JSON 结果</a>
+      <a class="btn" href="{{ url_for('records_page') }}">查看现行对照</a>
+      <a class="btn primary" href="{{ url_for('import_page') }}">整表换报 CSV</a>
+    </div>
+  </div>
+{% endif %}
+{% endblock %}

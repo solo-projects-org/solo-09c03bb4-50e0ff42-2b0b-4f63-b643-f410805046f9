@@ -1,0 +1,26 @@
+{# 渲染换算链上的步骤；steps 为 SegmentResult.to_dict() 中的 step 字典列表 #}
+{% macro chain_steps(steps) %}
+<ol class="chain">
+  {% for st in steps %}
+  <li class="step">
+    <span class="edge-id">#{{ st.comparison_id }}</span>
+    <span class="edge-decl">
+      记录：{{ st.datum_a }} ⇄ {{ st.datum_b }}
+      ，δ = H({{ st.datum_b }}) − H({{ st.datum_a }}) = <b>{{ st.delta_mm }}</b> mm
+      <span class="dim">（{{ st.valid_from }} 含 ~ {{ st.valid_to }} 不含）</span>
+    </span>
+    <span class="edge-use">
+      实际走向 {{ st.traversal_from }} → {{ st.traversal_to }}，
+      本步累加 <b>{{ st.signed_mm }}</b> mm
+    </span>
+  </li>
+  {% else %}
+  <li class="step muted">（无对照步骤：旧基准与目标基准同名时换算差为 0）</li>
+  {% endfor %}
+</ol>
+{% endmacro %}
+
+{# 状态徽章 #}
+{% macro status_badge(status, label) %}
+<span class="badge {{ status }}">{{ label }}</span>
+{% endmacro %}
