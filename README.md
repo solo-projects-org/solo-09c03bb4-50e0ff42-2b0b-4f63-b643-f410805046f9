@@ -72,7 +72,13 @@ python3 wsgi.py            # 默认 0.0.0.0:8000，可用 PORT 改端口
    - **缺依据**：目标统一基准不在旧基准的连通分量中（没有直接或中转链）。
    - **冲突**：已连通到统一基准，但分量内存在约束矛盾——某条边的声明差值与已建立的路径合计不符，即环上带符号求和（闭合差）非零。此时不给出单一换算值，而是列出证明环上的全部对照（含每条的实际走向与累加值、环闭合差）以及两条互相打架的路径。
    - **可换算**：所有约束一致，给出唯一毫米差与 BFS 确定的所据对照链（每条注明记录值、实际方向、是否取反）。
-5. **一次查询只用一份快照**：请求内一条 SQL 读出全表（含批次号），分段计算全部基于该列表；换报是原子事务，所以不会出现「半新半旧」的对照。
+5. **一次查询只用一份快照**：请求内一条 SQL 读出全表（含批次号），分段计算全部基于该列表；换报是原子事务，所以不会出现「半新半旧」的对照。每次查询都在请求开始时现读快照，因此**按开始读库时已生效的批次出数**。
+6. **同组对照只核算一次（进程内核算缓存）**：把「连通分量约束传播 + 冲突环核算」与「按目标出结论」拆成两步。前者只依赖**旧站基准 + 该原子时段同时有效的对照集合**，与查询目标、日期范围无关；后者从同一份分量核算里按所查目标取三态结论。Web 进程内维护线程安全的 LRU 缓存（`app/datumcore.py::EvaluationCache`），键为 `(旧站基准, 有效对照内容签名)`：
+   - 同一旧站换查不同目标、缩短日期范围（重叠时段）或并发相同查询，命中同一键时换算关系与冲突**只核算一次**，其余请求/分段直接复用；
+   - 并发命中同一键时只允许一个线程核算，其他线程等待并复用同一结果（核算异常时等待者自行重试，不缓存坏结果）；
+   - 缓存键是对照**内容签名**（id、基准名、毫米差、生效起止逐条参与）：换报后只要内容不同就自动分键，绝不会把旧核算误用到新表；换报后再退回内容相同的对照表（批次号已是新的）仍可复用到原核算；
+   - 缓存只存纯计算结果、不持有数据库连接，换报事务不会被查询或缓存阻塞；LRU 上限默认 4096 组（环境变量 `EVAL_CACHE_SIZE` 可调）。
+   - **目标不连通时仍报缺依据**：三态判定先判连通再判冲突，所以即使旧站所在分量内存在冲突，连不到的目标依旧是「缺依据」，不会把冲突算到它头上。
 
 ## HTTP API
 
@@ -85,11 +91,11 @@ python3 wsgi.py            # 默认 0.0.0.0:8000，可用 PORT 改端口
 | `POST /import/sample` | 一键载入内置样例换报 |
 | `GET /export.csv` | 导出当前对照（UTF-8 BOM） |
 | `GET /samples/<file>.csv` | 下载随附样例 |
-| `GET /api/health` | 健康检查与当前条数 |
+| `GET /api/health` | 健康检查与当前条数；含进程内核算缓存统计 `evaluation_cache`（命中/新核算/并发等待/淘汰/当前组数） |
 | `GET /api/datums` | 现行表中全部基准名 |
 | `GET /api/comparisons` | 现行对照 JSON + 快照批次 |
 | `GET /api/batches` | 换报批次历史（含 failed） |
-| `GET/POST /api/query` | 分段查询；参数 `old_datum,target_datum,date_from,date_to,end_exclusive` |
+| `GET/POST /api/query` | 分段查询；参数 `old_datum,target_datum,date_from,date_to,end_exclusive`；响应含 `groups_computed`（本次实际核算组数）、`groups_reused`（复用组数）、`batch_id`（所用快照批次） |
 | `POST /api/import` | JSON `{"csv_text":...}` 或 `multipart` 文件换报；失败 400 + `errors` |
 | `POST /api/sample` | API 方式载入样例 |
 
@@ -109,29 +115,36 @@ curl -s "http://localhost:8000/api/query?old_datum=老港站冻结基面&target_
 | `UNIFIED_DATUM` | `1985国家高程基准` | 查询页目标基准默认值 |
 | `PORT` / `HOST` | `8000` / `0.0.0.0` | 监听地址 |
 | `FLASK_SECRET_KEY` | 内置开发值 | 生产请覆盖（会话 flash） |
+| `EVAL_CACHE_SIZE` | `4096` | 进程内分量核算缓存的 LRU 上限（组数） |
 
 ## 测试与自测
 
 ```bash
 python3 -m pip install flask pytest        # 运行时仅需 Flask
-python3 -m pytest -q                       # 30+ 用例：核心分段/取反/冲突、CSV 校验、Web/API、交付物
+python3 -m pytest -q                       # 50+ 用例：核心分段/取反/冲突、CSV 校验、Web/API、核算缓存、交付物
 ```
 
-测试覆盖：样例 7 段的状态/数值/冲突环（−980 mm、ID 2/3/4）、半开边界、反向取反、等价路径一致、平行路径冲突、空表缺依据、同名基准零值、坏 CSV 逐行报错且旧表仍可查、整表替换后 ID 重排与新查询结果、页面渲染、导出与样例下载、Compose/Dockerfile 引用完整性。
+测试覆盖：样例 7 段的状态/数值/冲突环（−980 mm、ID 2/3/4）、半开边界、反向取反、等价路径一致、平行路径冲突、空表缺依据、同名基准零值、坏 CSV 逐行报错且旧表仍可查、整表替换后 ID 重排与新查询结果、页面渲染、导出与样例下载、Compose/Dockerfile 引用完整性；以及核算缓存专项（`tests/test_evaluation_cache.py`、`tests/test_web_cache.py`）：
+
+- 首次查询逐组核算、再次查询全部复用且结论逐段一致；
+- 换目标（含不连通目标仍报缺依据、即使旧站分量有冲突）、缩短日期范围、换旧站的复用/分键；
+- 冷缓存 8 线程并发下每组只核算一次、等待者复用；核算异常时等待者重试、不缓存坏结果；
+- 换报改一条对照只重算受影响组；换报退回内容相同的表（新批次号）仍复用原核算；坏 CSV 换报失败不污染缓存；
+- LRU 淘汰顺序、空有效组可缓存、无缓存参数时保持历史行为。
 
 ## 目录结构
 
 ```
 app/
-  datumcore.py   # 分段、图约束传播、冲突环证据（纯逻辑）
+  datumcore.py   # 分段、图约束传播、冲突环证据、EvaluationCache 进程内核算缓存（纯逻辑）
   csvio.py       # CSV 解码/表头别名/逐行校验/导出
   db.py          # SQLite schema、事务整表换报、一致快照
-  web.py         # Flask 页面与 JSON API、样例播种
+  web.py         # Flask 页面与 JSON API、样例播种、缓存接线与组数标注
   __init__.py
-templates/       # base / index（查询）/ import（换报）/ records（现行表）/ _macros
+templates/       # base / index（查询，含核算组数与目标快切）/ import（换报）/ records（现行表）/ _macros
 static/style.css
 samples/         # 完整样例、精简样例、报错样例
-tests/           # pytest 套件
+tests/           # pytest 套件（含 test_evaluation_cache / test_web_cache 缓存专项）
 Dockerfile  docker-compose.yml  .dockerignore  requirements.txt  wsgi.py
 ```
 
@@ -140,4 +153,5 @@ Dockerfile  docker-compose.yml  .dockerignore  requirements.txt  wsgi.py
 - 未做用户登录/权限与多用户审计账号；定位为档案室内网工具，`FLASK_SECRET_KEY` 需在部署时覆盖。
 - 冲突检测覆盖旧基准所在连通分量内的全部约束矛盾；若矛盾环位于与本次查询完全不连通的其他分量，不影响该查询结论（页面只对能连到统一基准的分量判冲突）。
 - 未做逐日水位数据本身的存储与逐点换算（本工具只回答「时段能否换统基准、差多少、依据哪几条对照」）。
-- 当前沙箱无 Docker 守护进程，Compose 编排未在本机实际 `docker compose up` 执行；应用已用与容器相同的启动命令（`python wsgi.py`）和临时 SQLite 做了 HTTP 实测，镜像构建需在装有 Docker 的环境执行。
+- 核算缓存是**单进程内**缓存：多进程/多副本部署时各进程独立缓存（本应用 Dockerfile 固定单进程多线程运行，档案室内网场景适用）；缓存只存纯函数计算结果，重启进程后随首次查询自然重建，不影响正确性。
+- 当前沙箱无 Docker 守护进程，Compose 编排未在本机实际 `docker compose up` 执行；应用已用与容器相同的启动命令（`python wsgi.py`）和临时 SQLite 做了 HTTP 实测（含冷缓存并发、换报/退回、目标快切），镜像构建需在装有 Docker 的环境执行。

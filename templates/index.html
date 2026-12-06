@@ -20,6 +20,15 @@
     <label for="target_datum">统一高程基准（目标）</label>
     <input type="text" id="target_datum" name="target_datum" list="datum-list"
            value="{{ form.target_datum }}" placeholder="例如：1985国家高程基准" required>
+    {% if datum_names %}
+    <div class="hint target-switch" role="group" aria-label="快切目标基准（保留旧站与日期段）">
+      <span class="muted">快切目标：</span>
+      {% for name in datum_names if name != form.old_datum %}
+      <a class="chip-link {{ 'current' if name == form.target_datum else '' }}"
+         href="{{ url_for('index', old_datum=form.old_datum, target_datum=name, date_from=form.date_from, date_to=form.date_to, end_mode=form.end_mode) }}">{{ name }}</a>
+      {% endfor %}
+    </div>
+    {% endif %}
   </div>
   <div class="field">
     <label for="date_from">查询起始日（含）</label>
@@ -65,7 +74,15 @@
     <span class="chip ok">可换算 {{ s.convertible }} 段</span>
     <span class="chip conflict">冲突 {{ s.conflict }} 段</span>
     <span class="chip missing">缺依据 {{ s.missing }} 段</span>
+    <span class="chip cache-chip" title="同一 Web 进程内，同旧站且有效对照逐条相同的组只核算一次；换目标、缩日期或并发查询命中缓存即复用">
+      本次实际核算 <b>{{ plan.groups_computed }}</b> 组 · 复用 <b>{{ plan.groups_reused }}</b> 组
+    </span>
   </div>
+  <p class="cache-note muted">
+    ⚡ 核算缓存（本进程累计）：命中 {{ cache_stats.hits }} 次、新核算 {{ cache_stats.misses }} 次、
+    并发等待复用 {{ cache_stats.waits }} 次、LRU 淘汰 {{ cache_stats.evictions }} 组、当前缓存 {{ cache_stats.entries }}/{{ cache_stats.max_entries }} 组。
+    缓存键为有效对照的内容签名：换目标、缩日期范围或并发查询命中即复用；换报后内容不同自动分键，换报退回内容相同的原表时原核算仍可复用。
+  </p>
 
   <div class="card">
     <h2>分段时间轴（块宽按天数比例，颜色即结论）</h2>

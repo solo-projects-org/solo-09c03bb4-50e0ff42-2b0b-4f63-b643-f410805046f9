@@ -392,3 +392,23 @@ table.evidence-table th { background: #fbeae8; color: #8f2418; }
   .brand-text { font-size: 16px; }
   .container { padding: 16px 12px 32px; }
 }
+
+/* ---------- 核算缓存指示与目标快切 ---------- */
+.chip.cache-chip {
+  background: #fff7e6; border-color: #f0d9a8; color: #8a5a00;
+}
+.chip.cache-chip b { font-size: 16px; }
+.cache-note { margin: -8px 0 18px; line-height: 1.7; }
+.target-switch { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 2px; }
+.chip-link {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: #fff;
+  color: var(--ink-soft);
+  font-size: 12.5px;
+  text-decoration: none;
+}
+.chip-link:hover { background: var(--brand-soft); border-color: #c7daf3; color: var(--brand-dark); text-decoration: none; }
+.chip-link.current { background: var(--brand); border-color: var(--brand); color: #fff; font-weight: 700; }

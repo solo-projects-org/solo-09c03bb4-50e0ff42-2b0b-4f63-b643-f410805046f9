@@ -18,7 +18,8 @@ CSV 中一条对照 ``(A, B, d, 生效起, 生效止)`` 的口径固定为：
 
 from __future__ import annotations
 
-from collections import deque
+import threading
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal
@@ -150,6 +151,52 @@ class ConflictEvidence:
         }
 
 
+@dataclass(frozen=True)
+class ComponentEvaluation:
+    """一次「与目标无关」的连通分量核算结果（可跨目标查询复用）。
+
+    对一个原子时段内同时有效的全部对照，从旧基准出发做带符号约束传播，
+    连通关系、路径与冲突环只取决于「旧站 + 有效对照集合」，与本次查哪个
+    目标基准无关；因此同一旧站换查多个目标时，这份核算只需做一次。
+    """
+
+    old_datum: str
+    active_ids: tuple[int, ...]
+    # H(n) - H(old_datum)；只包含旧基准所在连通分量内的基准
+    dist: dict[str, Decimal]
+    # BFS 树父指针：node -> (parent, parent->node 的实际步)
+    parent: dict[str, tuple[str, Step]]
+    # 分量内全部约束矛盾的证据（与目标无关，构造一次即可）
+    conflicts: list[ConflictEvidence]
+
+
+def _segment_note(
+    old_datum: str,
+    target_datum: str,
+    status: str,
+    active_count: int,
+    conflict_count: int,
+    path_len: int,
+) -> str:
+    """按结论生成分段说明文案（集中一处，保证缓存命中与直接核算口径一致）。"""
+    if status == STATUS_MISSING:
+        return (
+            f"该时段内同时有效的 {active_count} 条对照中，"
+            f"不存在从「{old_datum}」连通到统一基准「{target_datum}」的链路"
+            "（直接对照或多基准中转均无），缺换算依据。"
+        )
+    if status == STATUS_CONFLICT:
+        return (
+            f"「{old_datum}」在本段已能连通到「{target_datum}」，"
+            f"但 {conflict_count} 组同时有效的对照不能同时成立"
+            "（带符号差值构成非零闭合环），需档案员复核原始对照后才能换算。"
+        )
+    return (
+        f"本段 {active_count} 条有效对照构成的链路约束一致，"
+        f"沿 {path_len} 条对照由「{old_datum}」换算到「{target_datum}」。"
+    )
+
+
 @dataclass
 class SegmentResult:
     """一个原子时段的查询结论。"""
@@ -209,6 +256,12 @@ class QueryPlan:
     q_start: date
     q_end: date  # 不含
     segments: list[SegmentResult]
+    # 本次查询实际新核算的对照组数（每个原子时段对应一组有效对照）
+    groups_computed: int = 0
+    # 本次查询直接复用既有核算结果的对照组数
+    groups_reused: int = 0
+    # 本次查询依据的已提交批次 id（无批次时为 None）
+    batch_id: Optional[int] = None
 
     def summary(self) -> dict[str, int]:
         counts = {STATUS_CONVERTIBLE: 0, STATUS_MISSING: 0, STATUS_CONFLICT: 0}
@@ -231,6 +284,9 @@ class QueryPlan:
                 "date_to_inclusive": (self.q_end - timedelta(days=1)).isoformat(),
             },
             "summary": self.summary(),
+            "groups_computed": self.groups_computed,
+            "groups_reused": self.groups_reused,
+            "batch_id": self.batch_id,
             "segments": [s.to_dict() for s in self.segments],
         }
 
@@ -340,16 +396,17 @@ def _build_cycle(
     return cycle
 
 
-def evaluate_segment(
+def evaluate_component(
     old_datum: str,
-    target_datum: str,
-    start: date,
-    end: date,
     active: list[Comparison],
-) -> SegmentResult:
-    """求解单个原子时段。"""
+) -> ComponentEvaluation:
+    """对一个原子时段的有效对照做一次完整 BFS 约束传播核算。
+
+    核算内容（连通性、BFS 路径、约束矛盾与冲突环）只依赖旧基准与有效对照
+    集合，**与目标基准无关**：同一旧站换查不同目标时可直接复用本结果。
+    按 id 排序保证 BFS 选路在同一份数据上确定可复现。
+    """
     # 邻接表：每个端点记录 (邻点, 对照, 沿该方向的累加毫米差)。
-    # 按 id 排序保证 BFS 选路在同一份数据上确定可复现。
     adj: dict[str, list[tuple[str, Comparison, Decimal]]] = {}
     for r in sorted(active, key=lambda x: x.id):
         adj.setdefault(r.datum_a, []).append((r.datum_b, r, r.delta_mm))
@@ -417,10 +474,32 @@ def evaluate_segment(
                 )
             )
 
-    active_ids = [r.id for r in sorted(active, key=lambda x: x.id)]
-    active_sorted = sorted(active, key=lambda x: x.id)
+    active_ids = tuple(r.id for r in sorted(active, key=lambda x: x.id))
+    return ComponentEvaluation(
+        old_datum=old_datum,
+        active_ids=active_ids,
+        dist=dist,
+        parent=parent,
+        conflicts=conflicts,
+    )
 
-    if target_datum not in dist:
+
+def result_for_target(
+    evaluation: ComponentEvaluation,
+    target_datum: str,
+    start: date,
+    end: date,
+    active_sorted: list[Comparison],
+) -> SegmentResult:
+    """从一份与目标无关的分量核算，按所查目标得出三态结论。
+
+    三态判定顺序保持不变：先判连通（缺依据），再判分量内冲突。
+    因此目标不在旧站连通分量内时一律报缺依据——即使旧站分量内存在
+    互相冲突的对照，也不会把冲突算到不连通的目标头上。
+    """
+    active_ids = list(evaluation.active_ids)
+
+    if target_datum not in evaluation.dist:
         return SegmentResult(
             start=start,
             end=end,
@@ -429,15 +508,14 @@ def evaluate_segment(
             delta_mm=None,
             path=[],
             conflicts=[],
-            note=(
-                f"该时段内同时有效的 {len(active)} 条对照中，"
-                f"不存在从「{old_datum}」连通到统一基准「{target_datum}」的链路"
-                "（直接对照或多基准中转均无），缺换算依据。"
+            note=_segment_note(
+                evaluation.old_datum, target_datum, STATUS_MISSING,
+                len(active_ids), 0, 0,
             ),
-            active_records=active_sorted,
+            active_records=list(active_sorted),
         )
 
-    if conflicts:
+    if evaluation.conflicts:
         return SegmentResult(
             start=start,
             end=end,
@@ -445,17 +523,16 @@ def evaluate_segment(
             active_ids=active_ids,
             delta_mm=None,
             path=[],
-            conflicts=conflicts,
-            note=(
-                f"「{old_datum}」在本段已能连通到「{target_datum}」，"
-                f"但 {len(conflicts)} 组同时有效的对照不能同时成立"
-                "（带符号差值构成非零闭合环），需档案员复核原始对照后才能换算。"
+            conflicts=evaluation.conflicts,
+            note=_segment_note(
+                evaluation.old_datum, target_datum, STATUS_CONFLICT,
+                len(active_ids), len(evaluation.conflicts), 0,
             ),
-            active_records=active_sorted,
+            active_records=list(active_sorted),
         )
 
-    path = _root_path(target_datum, parent, old_datum)
-    delta = dist[target_datum]
+    path = _root_path(target_datum, evaluation.parent, evaluation.old_datum)
+    delta = evaluation.dist[target_datum]
     return SegmentResult(
         start=start,
         end=end,
@@ -464,12 +541,25 @@ def evaluate_segment(
         delta_mm=delta,
         path=path,
         conflicts=[],
-        note=(
-            f"本段 {len(active)} 条有效对照构成的链路约束一致，"
-            f"沿 {len(path)} 条对照由「{old_datum}」换算到「{target_datum}」。"
+        note=_segment_note(
+            evaluation.old_datum, target_datum, STATUS_CONVERTIBLE,
+            len(active_ids), 0, len(path),
         ),
-        active_records=active_sorted,
+        active_records=list(active_sorted),
     )
+
+
+def evaluate_segment(
+    old_datum: str,
+    target_datum: str,
+    start: date,
+    end: date,
+    active: list[Comparison],
+) -> SegmentResult:
+    """求解单个原子时段（保留原接口；内部改为分量核算 + 按目标出结论）。"""
+    evaluation = evaluate_component(old_datum, active)
+    active_sorted = sorted(active, key=lambda x: x.id)
+    return result_for_target(evaluation, target_datum, start, end, active_sorted)
 
 
 def plan_query(
@@ -478,8 +568,18 @@ def plan_query(
     target_datum: str,
     q_start: date,
     q_end_exclusive: date,
+    *,
+    cache: Optional["EvaluationCache"] = None,
+    batch_id: Optional[int] = None,
 ) -> QueryPlan:
-    """对一份已提交的对照快照执行完整查询。"""
+    """对一份已提交的对照快照执行完整查询。
+
+    传入 :class:`EvaluationCache` 时，每个原子时段的「旧站 + 有效对照集合」
+    分量核算按对照内容签名缓存：同旧站、有效对照逐条相同的组只核算一次，
+    换目标、缩短日期范围或并发查询都直接复用；换报后内容不同自动分键，
+    换报退回内容相同的对照表则继续复用。不传缓存时行为与历史版本完全
+    一致（逐段现场核算）。
+    """
     old_datum = old_datum.strip()
     target_datum = target_datum.strip()
     if not old_datum:
@@ -493,6 +593,7 @@ def plan_query(
         q_start=q_start,
         q_end=q_end_exclusive,
         segments=[],
+        batch_id=batch_id,
     )
     for start, end in build_segment_bounds(q_start, q_end_exclusive, records):
         active = [
@@ -500,10 +601,155 @@ def plan_query(
             for r in records
             if r.valid_from <= start and end <= r.valid_to
         ]
+        active_sorted = sorted(active, key=lambda x: x.id)
+
+        if cache is None:
+            evaluation = evaluate_component(old_datum, active)
+            plan.groups_computed += 1
+        else:
+            evaluation, was_reuse = cache.get_or_evaluate(
+                old_datum=old_datum,
+                active=active_sorted,
+            )
+            if was_reuse:
+                plan.groups_reused += 1
+            else:
+                plan.groups_computed += 1
+
         plan.segments.append(
-            evaluate_segment(old_datum, target_datum, start, end, active)
+            result_for_target(evaluation, target_datum, start, end, active_sorted)
         )
     return plan
+
+
+class EvaluationCache:
+    """进程内线程安全的分量核算 LRU 缓存（不依赖 Flask / SQLite）。
+
+    缓存键为 ``(旧站基准名, 有效对照内容签名)``，签名逐条包含对照 id、
+    两个基准名、毫米差与生效起止：
+
+    * 同旧站、有效对照逐条相同 -> 同一份 :class:`ComponentEvaluation`，
+      换算关系与冲突只核算一次，与查询日期范围、目标基准、请求来源无关；
+    * 换报后只要任一条对照内容不同，签名就不同，绝不会把旧核算误用到新表；
+      而「换报退回」到内容相同的对照表时（即使批次号是新的），仍可直接
+      复用此前的核算结果；
+    * 并发命中同一键时，只允许一个线程执行核算，其余线程等待并复用同一
+      结果（核算线程异常时等待者会自行重试，不会被坏结果污染）。
+
+    每次查询使用哪份对照仍由请求开始时读取的数据库快照决定，缓存只存放
+    纯计算结果、不持有数据库连接，因此换报事务不会被它阻塞。
+    """
+
+    def __init__(self, max_entries: int = 4096) -> None:
+        if max_entries <= 0:
+            raise ValueError("max_entries 必须为正整数")
+        self._max_entries = max_entries
+        self._store: "OrderedDict[tuple, ComponentEvaluation]" = OrderedDict()
+        # 每个键一把事件锁，保证同键并发只核算一次
+        self._key_locks: dict[tuple, threading.Event] = {}
+        self._guard = threading.Lock()
+        # 进程级累计统计（页面/健康检查可观测）
+        self._hits = 0
+        self._misses = 0
+        self._waits = 0
+        self._evictions = 0
+
+    @staticmethod
+    def _signature(active: list[Comparison]) -> tuple:
+        """有效对照集合的内容签名：任一字段不同即得到不同的键。"""
+        return tuple(
+            (
+                r.id,
+                r.datum_a,
+                r.datum_b,
+                r.delta_mm,
+                r.valid_from,
+                r.valid_to,
+            )
+            for r in active
+        )
+
+    def make_key(self, old_datum: str, active: list[Comparison]) -> tuple:
+        return (old_datum, self._signature(active))
+
+    def get_or_evaluate(
+        self,
+        old_datum: str,
+        active: list[Comparison],
+    ) -> tuple[ComponentEvaluation, bool]:
+        """返回分量核算结果与「是否复用缓存」标记；同键并发只核算一次。"""
+        key = self.make_key(old_datum, active)
+
+        with self._guard:
+            cached = self._store.get(key)
+            if cached is not None:
+                self._store.move_to_end(key)
+                self._hits += 1
+                return cached, True
+            event = self._key_locks.get(key)
+            if event is None:
+                # 本线程负责核算
+                event = threading.Event()
+                self._key_locks[key] = event
+                owner = True
+            else:
+                # 已有其他线程在核算同键，等待其结果
+                owner = False
+                self._waits += 1
+
+        if not owner:
+            event.wait()
+            with self._guard:
+                cached = self._store.get(key)
+                if cached is not None:
+                    self._hits += 1
+                    return cached, True
+                # 核算者失败（异常），等待者升级为核算者重试
+                new_event = self._key_locks.get(key)
+                if new_event is None:
+                    new_event = threading.Event()
+                    self._key_locks[key] = new_event
+                event = new_event
+                owner = True
+
+        try:
+            evaluation = evaluate_component(old_datum, active)
+        except BaseException:
+            with self._guard:
+                # 唤醒等待者；它们在缓存里取不到结果会自行重试
+                evt = self._key_locks.pop(key, None)
+            if evt is not None:
+                evt.set()
+            raise
+
+        with self._guard:
+            self._store[key] = evaluation
+            self._misses += 1
+            while len(self._store) > self._max_entries:
+                self._store.popitem(last=False)
+                self._evictions += 1
+            evt = self._key_locks.pop(key, None)
+        if evt is not None:
+            evt.set()
+        return evaluation, False
+
+    def stats(self) -> dict[str, int]:
+        """进程级缓存统计（累计值，跨请求）。"""
+        with self._guard:
+            return {
+                "entries": len(self._store),
+                "max_entries": self._max_entries,
+                "hits": self._hits,
+                "misses": self._misses,
+                "waits": self._waits,
+                "evictions": self._evictions,
+            }
+
+    def clear(self) -> None:
+        """清空缓存（主要供测试使用）。"""
+        with self._guard:
+            self._store.clear()
+            self._key_locks.clear()
 
 
 def resolve_query_dates(

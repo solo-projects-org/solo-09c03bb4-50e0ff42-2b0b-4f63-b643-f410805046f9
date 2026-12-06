@@ -49,6 +49,7 @@ from .csvio import (
 from .datumcore import (
     STATUS_LABELS,
     Comparison,
+    EvaluationCache,
     mm_text,
     plan_query,
     resolve_query_dates,
@@ -176,6 +177,12 @@ def create_app(config_overrides: Optional[dict[str, Any]] = None) -> Flask:
 
     repo = Repository(app.config["DB_PATH"])
     app.extensions["datum_repo"] = repo
+    # 进程内分量核算缓存：同旧站、有效对照逐条相同的组只核算一次。
+    # 键为对照内容签名，换报后内容不同自动分键；换报退回内容相同的表可复用。
+    evaluation_cache = EvaluationCache(
+        max_entries=int(os.environ.get("EVAL_CACHE_SIZE", "4096"))
+    )
+    app.extensions["evaluation_cache"] = evaluation_cache
 
     @app.template_filter("mm")
     def _mm_filter(value: Any) -> str:
@@ -195,14 +202,21 @@ def create_app(config_overrides: Optional[dict[str, Any]] = None) -> Flask:
     def get_repo() -> Repository:
         return app.extensions["datum_repo"]  # type: ignore[return-value]
 
+    def get_cache() -> EvaluationCache:
+        return app.extensions["evaluation_cache"]  # type: ignore[return-value]
+
     def run_query_for_params(params: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]:
-        snapshot = get_repo().load_snapshot()  # 一次请求只读取这一份快照
+        # 每次请求都在这里现读快照：本次查询只按「开始读库时已生效的批次」出数。
+        snapshot = get_repo().load_snapshot()
+        batch_id = snapshot.batch.id if snapshot.batch else None
         plan = plan_query(
             snapshot.records,
             params["old_datum"],
             params["target_datum"],
             params["q_start"],
             params["q_end_exclusive"],
+            cache=get_cache(),
+            batch_id=batch_id,
         )
         return snapshot, plan, plan.to_dict()
 
@@ -256,6 +270,7 @@ def create_app(config_overrides: Optional[dict[str, Any]] = None) -> Flask:
         snapshot_meta: Optional[dict[str, Any]] = None
         form_error: Optional[str] = None
         params: Optional[dict[str, Any]] = None
+        cache_stats = get_cache().stats()
         try:
             params = extract_query_params(form)
             snapshot, plan, plan_payload = run_query_for_params(params)
@@ -271,6 +286,7 @@ def create_app(config_overrides: Optional[dict[str, Any]] = None) -> Flask:
             datum_names=names,
             plan=plan_payload,
             snapshot=snapshot_meta,
+            cache_stats=get_cache().stats(),
             form_error=form_error,
             api_query_url=url_for("api_query"),
         )
@@ -373,6 +389,7 @@ def create_app(config_overrides: Optional[dict[str, Any]] = None) -> Flask:
                 "db_path": str(repo.path),
                 "comparison_count": repo.count(),
                 "unified_datum": app.config["UNIFIED_DATUM"],
+                "evaluation_cache": get_cache().stats(),
             }
         )
 
